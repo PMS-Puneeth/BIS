@@ -1,0 +1,166 @@
+"""
+Gene Expression Programming (GEP) multi-class image classifier.
+
+Inspired by: Aquino et al., "A gene expression programming approach for
+evolving multi-class image classifiers", IEEE LA-CCI 2017.
+(This is a simplified re-implementation of the idea, not the authors' code.)
+
+Pipeline: images -> features -> PCA -> GEP (one gene per class)
+          -> Softmax linker -> cross-entropy fitness -> evolve -> evaluate.
+"""
+import numpy as np
+from sklearn.datasets import load_digits
+from sklearn.decomposition import PCA
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import StandardScaler
+from sklearn.tree import DecisionTreeClassifier
+
+rng = np.random.default_rng(42)
+
+# ------------------------------------------------------------------ settings
+N_PCA, HEAD, POP, GENS = 16, 12, 150, 250
+TAIL = HEAD + 1                      # tail = h*(max_arity-1)+1, max_arity = 2
+LEN = HEAD + TAIL                    # gene length
+FUNCS = ["+", "-", "*", "/"]         # symbols 0..3, all arity 2
+N_F = len(FUNCS)
+CONSTS = np.array([-1.0, 0.5, 1.0, 2.0, 3.0])
+N_TERM = N_PCA + len(CONSTS)         # symbols N_F .. N_F+N_TERM-1 are terminals
+P_MUT, P_IS, P_CX, TOUR = 0.08, 0.15, 0.7, 4
+
+
+# ------------------------------------------------------------------ data
+def load_data():
+    X, y = load_digits(return_X_y=True)          # 8x8 grey-scale digit images
+    Xtr, Xte, ytr, yte = train_test_split(
+        X, y, test_size=0.3, stratify=y, random_state=0)
+    sc = StandardScaler().fit(Xtr)
+    pca = PCA(n_components=N_PCA, random_state=0).fit(sc.transform(Xtr))
+    f = lambda A: pca.transform(sc.transform(A))
+    return f(Xtr), f(Xte), ytr, yte
+
+
+# ------------------------------------------------------------------ GEP core
+def express(gene, X):
+    """Decode a gene (K-expression, breadth-first) and evaluate on X."""
+    children, nxt, level = {}, 1, [0]
+    while level:                                 # build the expression tree
+        new = []
+        for n in level:
+            a = 2 if gene[n] < N_F else 0
+            children[n] = list(range(nxt, nxt + a))
+            nxt += a
+            new += children[n]
+        level = new
+
+    def ev(n):
+        s = gene[n]
+        if s >= N_F:                             # terminal
+            t = s - N_F
+            return X[:, t] if t < N_PCA else np.full(len(X), CONSTS[t - N_PCA])
+        a, b = ev(children[n][0]), ev(children[n][1])
+        if s == 0: return a + b
+        if s == 1: return a - b
+        if s == 2: return a * b
+        return np.where(np.abs(b) > 1e-6, a / np.where(b == 0, 1, b), 1.0)
+
+    return np.clip(np.nan_to_num(ev(0)), -50, 50)
+
+
+def softmax(Z):
+    Z = Z - Z.max(axis=1, keepdims=True)
+    E = np.exp(Z)
+    return E / E.sum(axis=1, keepdims=True)
+
+
+def predict_proba(chrom, X):
+    """Softmax linker: one gene per class -> class probabilities."""
+    return softmax(np.column_stack([express(g, X) for g in chrom]))
+
+
+def loss(chrom, X, y):
+    """Cross-entropy loss (lower is better)."""
+    P = predict_proba(chrom, X)
+    return -np.mean(np.log(P[np.arange(len(y)), y] + 1e-12))
+
+
+# ------------------------------------------------------------------ genetics
+def random_chrom(n_classes):
+    c = np.empty((n_classes, LEN), dtype=int)
+    c[:, :HEAD] = rng.integers(0, N_F + N_TERM, (n_classes, HEAD))
+    c[:, HEAD:] = rng.integers(N_F, N_F + N_TERM, (n_classes, TAIL))
+    return c
+
+
+def mutate(c):
+    c = c.copy()
+    for g in range(c.shape[0]):
+        for i in range(LEN):
+            if rng.random() < P_MUT:
+                c[g, i] = (rng.integers(0, N_F + N_TERM) if i < HEAD
+                           else rng.integers(N_F, N_F + N_TERM))
+    return c
+
+
+def transpose_is(c):
+    """IS transposition: copy a short segment into the head (not the root)."""
+    c = c.copy()
+    for g in range(c.shape[0]):
+        if rng.random() < P_IS:
+            L = rng.integers(1, 4)
+            s = rng.integers(0, LEN - L)
+            seg = c[g, s:s + L].copy()
+            t = rng.integers(1, HEAD)
+            head = np.concatenate([c[g, :t], seg, c[g, t:HEAD]])[:HEAD]
+            c[g, :HEAD] = head
+    return c
+
+
+def crossover(a, b):
+    """One-point recombination on the flattened chromosome."""
+    if rng.random() > P_CX:
+        return a.copy()
+    fa, fb = a.ravel(), b.ravel()
+    p = rng.integers(1, len(fa))
+    return np.concatenate([fa[:p], fb[p:]]).reshape(a.shape)
+
+
+def tournament(pop, fit):
+    idx = rng.integers(0, len(pop), TOUR)
+    return pop[idx[np.argmin(fit[idx])]]
+
+
+def evolve(Xtr, ytr, n_classes):
+    pop = [random_chrom(n_classes) for _ in range(POP)]
+    best, best_f = None, np.inf
+    for gen in range(GENS):
+        fit = np.array([loss(c, Xtr, ytr) for c in pop])
+        i = fit.argmin()
+        if fit[i] < best_f:
+            best, best_f = pop[i].copy(), fit[i]
+        if gen % 25 == 0 or gen == GENS - 1:
+            acc = np.mean(predict_proba(best, Xtr).argmax(1) == ytr)
+            print(f"gen {gen:3d}  best CE loss {best_f:.4f}  train acc {acc:.3f}")
+        new = [best.copy()]                      # elitism
+        while len(new) < POP:
+            child = crossover(tournament(pop, fit), tournament(pop, fit))
+            new.append(transpose_is(mutate(child)))
+        pop = new
+    return best
+
+
+# ------------------------------------------------------------------ main
+if __name__ == "__main__":
+    Xtr, Xte, ytr, yte = load_data()
+    n_classes = len(np.unique(ytr))
+
+    best = evolve(Xtr, ytr, n_classes)
+    gep_acc = np.mean(predict_proba(best, Xte).argmax(1) == yte)
+
+    dt = DecisionTreeClassifier(random_state=0).fit(Xtr, ytr)
+    rf = RandomForestClassifier(n_estimators=100, random_state=0).fit(Xtr, ytr)
+
+    print("\n=== Test accuracy (same PCA features) ===")
+    print(f"GEP (Softmax linker, CE fitness): {gep_acc:.3f}")
+    print(f"Decision Tree (C4.5-like)       : {dt.score(Xte, yte):.3f}")
+    print(f"Random Forest                   : {rf.score(Xte, yte):.3f}")
