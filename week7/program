@@ -1,0 +1,300 @@
+"""
+GEP for multi-class image classification
+Implementation following the pipeline described in the abstract of:
+
+  N. M. R. Aquino, M. Ribeiro, M. Gutoski, C. M. V. Benitez, H. S. Lopes,
+  "A gene expression programming approach for evolving multi-class image
+  classifiers", 2017 IEEE LA-CCI. DOI: 10.1109/LA-CCI.2017.8285696
+
+Pipeline (as in the abstract):
+  1. Extract COLOUR + TEXTURE + SHAPE descriptors from each image
+  2. Reduce dimensionality with PCA, concatenate -> feature vector
+  3. GEP evolves expression trees (features = terminals) as classifiers
+     - one gene per class, combined by a SOFTMAX-based linker
+  4. Compare 3 fitness functions: cross-entropy loss (CE), accuracy (ACC),
+     product of sensitivity and specificity (SESP)
+  5. Compare with tree classifiers: C4.5-like decision tree and Random Forest
+  6. Run on a BALANCED and an UNBALANCED version of the dataset
+
+NOTE: written from the abstract only (full text is paywalled), so details
+(descriptor choices, GEP parameters) are my own and may differ from the paper.
+
+Usage:
+  python gep_paper_implementation.py                 # demo on sklearn digits
+  python gep_paper_implementation.py --data my_imgs  # folder with one
+                                                     # sub-folder per class
+"""
+import argparse
+import os
+
+import numpy as np
+from skimage import color, io, transform
+from skimage.feature import graycomatrix, graycoprops, hog, local_binary_pattern
+from skimage.filters import threshold_otsu
+from skimage.measure import moments_central, moments_hu, moments_normalized
+from sklearn.datasets import load_digits
+from sklearn.decomposition import PCA
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.metrics import f1_score
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import StandardScaler
+from sklearn.tree import DecisionTreeClassifier
+
+SIZE = 32  # images are resized to SIZE x SIZE
+
+
+# ============================================================ 1. DATA
+def load_folder(path):
+    X, y, names = [], [], sorted(os.listdir(path))
+    for label, cls in enumerate(names):
+        for f in os.listdir(os.path.join(path, cls)):
+            try:
+                img = io.imread(os.path.join(path, cls, f))
+            except Exception:
+                continue
+            if img.ndim == 2:
+                img = color.gray2rgb(img)
+            img = transform.resize(img[..., :3], (SIZE, SIZE), anti_aliasing=True)
+            X.append((img * 255).astype(np.uint8))
+            y.append(label)
+    return np.array(X), np.array(y)
+
+
+def load_demo():
+    d = load_digits()
+    X = [(color.gray2rgb(transform.resize(im / 16.0, (SIZE, SIZE))) * 255)
+         .astype(np.uint8) for im in d.images]
+    return np.array(X), d.target
+
+
+def make_unbalanced(X, y, rng, min_frac=0.1):
+    """Keep a decreasing fraction of each class (1.0 ... min_frac)."""
+    classes = np.unique(y)
+    fracs = np.linspace(1.0, min_frac, len(classes))
+    keep = []
+    for c, f in zip(classes, fracs):
+        idx = np.where(y == c)[0]
+        keep += list(rng.choice(idx, max(5, int(len(idx) * f)), replace=False))
+    keep = np.array(keep)
+    return X[keep], y[keep]
+
+
+# ============================================================ 2. DESCRIPTORS
+def colour_desc(img):
+    hsv = color.rgb2hsv(img)
+    mean_std = np.r_[img.reshape(-1, 3).mean(0), img.reshape(-1, 3).std(0)] / 255
+    hue_hist = np.histogram(hsv[..., 0], bins=8, range=(0, 1), density=True)[0]
+    return np.r_[mean_std, hue_hist]
+
+
+def texture_desc(img):
+    g = (color.rgb2gray(img) * 255).astype(np.uint8)
+    lbp = local_binary_pattern(g, 8, 1, "uniform")
+    lbp_hist = np.histogram(lbp, bins=10, range=(0, 10), density=True)[0]
+    glcm = graycomatrix(g // 8, [1], [0, np.pi / 2], levels=32,
+                        symmetric=True, normed=True)
+    props = [graycoprops(glcm, p).mean() for p in
+             ("contrast", "homogeneity", "energy", "correlation")]
+    return np.r_[lbp_hist, props]
+
+
+def shape_desc(img):
+    g = color.rgb2gray(img)
+    binary = (g > threshold_otsu(g)).astype(float)
+    hu = moments_hu(moments_normalized(moments_central(binary)))
+    hu = -np.sign(hu) * np.log10(np.abs(hu) + 1e-30)          # log-scale
+    h = hog(g, orientations=8, pixels_per_cell=(16, 16), cells_per_block=(1, 1))
+    return np.r_[hu, h]
+
+
+def extract(X):
+    """Returns the three descriptor blocks (n_samples x n_features each)."""
+    return (np.array([colour_desc(i) for i in X]),
+            np.array([texture_desc(i) for i in X]),
+            np.array([shape_desc(i) for i in X]))
+
+
+def reduce_and_concat(blocks_tr, blocks_te, n_comp=6):
+    """Standardize + PCA on EACH descriptor family, then concatenate."""
+    out_tr, out_te = [], []
+    for btr, bte in zip(blocks_tr, blocks_te):
+        sc = StandardScaler().fit(btr)
+        k = min(n_comp, btr.shape[1])
+        pca = PCA(n_components=k, random_state=0).fit(sc.transform(btr))
+        out_tr.append(pca.transform(sc.transform(btr)))
+        out_te.append(pca.transform(sc.transform(bte)))
+    Ftr, Fte = np.hstack(out_tr), np.hstack(out_te)
+    s = StandardScaler().fit(Ftr)
+    return s.transform(Ftr), s.transform(Fte)
+
+
+# ============================================================ 3. GEP
+class GEP:
+    FUNCS = 4                       # symbols 0..3 : + - * /  (arity 2)
+    CONSTS = np.array([-1.0, 0.5, 1.0, 2.0, 3.0])
+
+    def __init__(self, n_feat, n_classes, fitness="ce", head=10, pop=100,
+                 gens=150, p_mut=0.07, p_is=0.15, p_cx=0.7, tour=4, seed=0):
+        self.nf, self.nc, self.fitness = n_feat, n_classes, fitness
+        self.head, self.tail = head, head + 1          # tail = h*(2-1)+1
+        self.len = self.head + self.tail
+        self.n_term = n_feat + len(self.CONSTS)
+        self.pop, self.gens = pop, gens
+        self.p_mut, self.p_is, self.p_cx, self.tour = p_mut, p_is, p_cx, tour
+        self.rng = np.random.default_rng(seed)
+
+    # ---- gene expression (K-expression -> tree -> value) ----
+    def _express(self, gene, X):
+        F, children, nxt, level = self.FUNCS, {}, 1, [0]
+        while level:
+            new = []
+            for n in level:
+                a = 2 if gene[n] < F else 0
+                children[n] = list(range(nxt, nxt + a))
+                nxt += a
+                new += children[n]
+            level = new
+
+        def ev(n):
+            s = gene[n]
+            if s >= F:
+                t = s - F
+                return (X[:, t] if t < self.nf
+                        else np.full(len(X), self.CONSTS[t - self.nf]))
+            a, b = ev(children[n][0]), ev(children[n][1])
+            if s == 0: return a + b
+            if s == 1: return a - b
+            if s == 2: return a * b
+            return np.where(np.abs(b) > 1e-6, a / np.where(b == 0, 1, b), 1.0)
+
+        return np.clip(np.nan_to_num(ev(0)), -50, 50)
+
+    # ---- SOFTMAX linker: one gene per class ----
+    def proba(self, chrom, X):
+        Z = np.column_stack([self._express(g, X) for g in chrom])
+        Z = np.exp(Z - Z.max(1, keepdims=True))
+        return Z / Z.sum(1, keepdims=True)
+
+    def predict(self, X):
+        return self.proba(self.best_, X).argmax(1)
+
+    # ---- fitness functions (all converted to "lower is better") ----
+    def _loss(self, chrom, X, y):
+        P = self.proba(chrom, X)
+        if self.fitness == "ce":                         # cross-entropy
+            return -np.mean(np.log(P[np.arange(len(y)), y] + 1e-12))
+        pred = P.argmax(1)
+        if self.fitness == "acc":                        # accuracy
+            return 1 - np.mean(pred == y)
+        sesp = []                                        # sens * spec, macro
+        for c in range(self.nc):
+            tp = np.sum((pred == c) & (y == c)); fn = np.sum((pred != c) & (y == c))
+            tn = np.sum((pred != c) & (y != c)); fp = np.sum((pred == c) & (y != c))
+            sesp.append((tp / max(tp + fn, 1)) * (tn / max(tn + fp, 1)))
+        return 1 - np.mean(sesp)
+
+    # ---- genetic operators ----
+    def _random(self):
+        c = np.empty((self.nc, self.len), dtype=int)
+        c[:, :self.head] = self.rng.integers(0, self.FUNCS + self.n_term,
+                                             (self.nc, self.head))
+        c[:, self.head:] = self.rng.integers(self.FUNCS, self.FUNCS + self.n_term,
+                                             (self.nc, self.tail))
+        return c
+
+    def _mutate(self, c):
+        c = c.copy()
+        mask = self.rng.random(c.shape) < self.p_mut
+        for g, i in zip(*np.where(mask)):
+            c[g, i] = (self.rng.integers(0, self.FUNCS + self.n_term)
+                       if i < self.head
+                       else self.rng.integers(self.FUNCS, self.FUNCS + self.n_term))
+        return c
+
+    def _is_transpose(self, c):
+        c = c.copy()
+        for g in range(self.nc):
+            if self.rng.random() < self.p_is:
+                L = self.rng.integers(1, 4)
+                s = self.rng.integers(0, self.len - L)
+                seg, t = c[g, s:s + L].copy(), self.rng.integers(1, self.head)
+                c[g, :self.head] = np.concatenate(
+                    [c[g, :t], seg, c[g, t:self.head]])[:self.head]
+        return c
+
+    def _crossover(self, a, b):
+        if self.rng.random() > self.p_cx:
+            return a.copy()
+        fa, fb = a.ravel(), b.ravel()
+        if self.rng.random() < 0.5:                       # one-point
+            p = self.rng.integers(1, len(fa))
+            return np.concatenate([fa[:p], fb[p:]]).reshape(a.shape)
+        p, q = sorted(self.rng.integers(1, len(fa), 2))  # two-point
+        return np.concatenate([fa[:p], fb[p:q], fa[q:]]).reshape(a.shape)
+
+    def _select(self, pop, fit):
+        i = self.rng.integers(0, len(pop), self.tour)
+        return pop[i[np.argmin(fit[i])]]
+
+    # ---- evolution loop ----
+    def fit(self, X, y, verbose=False):
+        pop = [self._random() for _ in range(self.pop)]
+        self.best_, best_f = None, np.inf
+        for gen in range(self.gens):
+            fit = np.array([self._loss(c, X, y) for c in pop])
+            if fit.min() < best_f:
+                best_f, self.best_ = fit.min(), pop[fit.argmin()].copy()
+            if verbose and (gen % 25 == 0 or gen == self.gens - 1):
+                print(f"    gen {gen:3d}  best {self.fitness} loss {best_f:.4f}")
+            new = [self.best_.copy()]                       # elitism
+            while len(new) < self.pop:
+                child = self._crossover(self._select(pop, fit), self._select(pop, fit))
+                new.append(self._is_transpose(self._mutate(child)))
+            pop = new
+        return self
+
+
+# ============================================================ 4. EXPERIMENT
+def run(X, y, tag, args, rng):
+    print(f"\n{'=' * 64}\n{tag}: {len(y)} images, class counts = "
+          f"{np.bincount(y).tolist()}\n{'=' * 64}")
+    Xtr, Xte, ytr, yte = train_test_split(X, y, test_size=0.3, stratify=y,
+                                          random_state=0)
+    Ftr, Fte = reduce_and_concat(extract(Xtr), extract(Xte), args.pca)
+    print(f"feature vector size after PCA + concat: {Ftr.shape[1]}")
+
+    rows = []
+    for fit in ("ce", "acc", "sesp"):
+        gep = GEP(Ftr.shape[1], len(np.unique(y)), fitness=fit, pop=args.pop,
+                  gens=args.gens, seed=1).fit(Ftr, ytr, verbose=args.verbose)
+        p = gep.predict(Fte)
+        rows.append((f"GEP ({fit.upper()} fitness)", np.mean(p == yte),
+                     f1_score(yte, p, average="macro")))
+    for name, clf in (
+        ("Decision Tree (C4.5-like)", DecisionTreeClassifier(criterion="entropy",
+                                                             random_state=0)),
+        ("Random Forest", RandomForestClassifier(n_estimators=100,
+                                                 random_state=0)),
+    ):
+        p = clf.fit(Ftr, ytr).predict(Fte)
+        rows.append((name, np.mean(p == yte), f1_score(yte, p, average="macro")))
+
+    print(f"\n{'Method':<28}{'Accuracy':>10}{'Macro-F1':>10}")
+    for n, a, f in rows:
+        print(f"{n:<28}{a:>10.3f}{f:>10.3f}")
+
+
+if __name__ == "__main__":
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--data", default=None, help="folder: one sub-folder per class")
+    ap.add_argument("--pop", type=int, default=100)
+    ap.add_argument("--gens", type=int, default=150)
+    ap.add_argument("--pca", type=int, default=6, help="PCA comps per descriptor")
+    ap.add_argument("--verbose", action="store_true")
+    args, _ = ap.parse_known_args()  # ignores Colab/Jupyter kernel args (-f ...)
+
+    rng = np.random.default_rng(0)
+    X, y = load_folder(args.data) if args.data else load_demo()
+    run(X, y, "BALANCED dataset", args, rng)
+    Xu, yu = make_unbalanced(X, y, rng)
+    run(Xu, yu, "UNBALANCED dataset", args, rng)
